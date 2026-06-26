@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3-30-300 MapLibre Optimizer with Search</title>
+    <script src="https://unpkg.com/maplibre-gl@4.5.0/dist/maplibre-gl.js"></script>
+    <link href="https://unpkg.com/maplibre-gl@4.5.0/dist/maplibre-gl.css" rel="stylesheet" />
+    <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+    <style>
+        body { margin: 0; padding: 0; }
+        #map { position: absolute; top: 0; bottom: 0; width: 100%; }
+        #controls {
+            position: absolute; top: 10px; left: 10px; z-index: 1;
+            background: white; padding: 15px; border-radius: 8px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3); width: 280px; font-family: sans-serif;
+        }
+        .title-container { display: flex; align-items: center; justify-content: space-between; }
+        .title-container h3 { margin: 0; }
+        
+        /* Info Button */
+        .info-btn {
+            background: #3498db; color: white; border: none; border-radius: 50%;
+            width: 24px; height: 24px; font-weight: bold; font-family: serif;
+            cursor: pointer; display: flex; align-items: center; justify-content: center;
+            font-size: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+        }
+        .info-btn:hover { background: #2980b9; }
+
+        button.action-btn { width: 100%; padding: 8px; margin-top: 10px; cursor: pointer; font-weight: bold; }
+        
+        /* Search Box Styling */
+        .search-container { position: relative; margin-top: 10px; margin-bottom: 10px; }
+        #search-input { width: 93%; padding: 8px; border: 1px solid #ccc; border-radius: 4px; }
+        #search-results { 
+            position: absolute; width: 100%; max-height: 200px; overflow-y: auto;
+            background: white; border: 1px solid #ccc; border-top: none; display: none;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1); border-radius: 0 0 4px 4px; padding: 0; margin: 0; list-style: none;
+            z-index: 10;
+        }
+        #search-results li { padding: 8px; cursor: pointer; font-size: 13px; }
+        #search-results li:hover { background: #eee; }
+
+        /* Modal Overlay & Box Styling */
+        .modal-overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.5); display: flex; align-items: center;
+            justify-content: center; z-index: 1000; display: none;
+            font-family: sans-serif;
+        }
+        .modal-content {
+            background: white; padding: 25px; border-radius: 8px;
+            max-width: 450px; width: 90%; box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            position: relative; line-height: 1.5;
+        }
+        .modal-content h4 { margin-top: 0; color: #2c3e50; font-size: 18px; border-bottom: 2px solid #ecf0f1; padding-bottom: 8px;}
+        .modal-close {
+            position: absolute; top: 12px; right: 15px; background: none;
+            border: none; font-size: 20px; cursor: pointer; color: #95a5a6; font-weight: bold;
+        }
+        .modal-close:hover { color: #34495e; }
+        .rule-box { background: #f8f9fa; padding: 10px 15px; border-left: 4px solid #2ecc71; margin: 12px 0; border-radius: 0 4px 4px 0; }
+        .warning-box { background: #fff3cd; padding: 10px 15px; border-left: 4px solid #ffc107; color: #856404; margin-top: 15px; border-radius: 0 4px 4px 0; font-size: 13px; }
+    </style>
+</head>
+<body>
+
+<div id="controls">
+    <div class="title-container">
+        <h3>3-30-300 Tree Analyzer</h3>
+        <button class="info-btn" onclick="toggleModal(true)">i</button>
+    </div>
+    
+    <div class="search-container">
+        <input type="text" id="search-input" placeholder="🔍 Search city (e.g. Amsterdam)..." oninput="handleSearch(this.value)">
+        <ul id="search-results"></ul>
+    </div>
+
+    <p style="font-size: 12px; color: #666; margin: 5px 0;">Zoom to a neighborhood and click below to evaluate.</p>
+    <button class="action-btn" onclick="analyzeArea()">Analyze View</button>
+    <div id="status" style="margin-top:10px; font-size: 13px; font-weight:bold; color: #555;"></div>
+</div>
+
+<div id="map"></div>
+
+<div id="info-modal" class="modal-overlay" onclick="if(event.target === this) toggleModal(false)">
+    <div class="modal-content">
+        <button class="modal-close" onclick="toggleModal(false)">&times;</button>
+        <h4>About the 3-30-300 Rule</h4>
+        <p>The <b>3-30-300 rule</b> is an urban forestry guideline proposed by Cecil Konijnendijk to ensure healthy, climate-resilient neighborhoods:</p>
+        
+        <div class="rule-box">
+            <b>3</b> – Every citizen should see at least 3 trees from their home.<br>
+            <b>30</b> – Every neighborhood should have a 30% tree canopy cover.<br>
+            <b>300</b> – Every citizen should live within 300 meters of a public green space/park.
+        </div>
+
+        <div class="warning-box">
+            <b>⚠️ Important Map Limitation:</b><br>
+            This application analyzes vector points and boundaries. It looks specifically for <b>individual registered trees (within 35m)</b> and <b>designated park shapes</b>. It <u>does not</u> compute continuous raster canopy surface profiles or evaluate actual 30% leaf canopy coverage over building properties.
+        </div>
+    </div>
+</div>
+
+<script>
+    let cityData = [];
+
+    const API_ENDPOINTS = [
+        'https://overpass-api.de/api/interpreter',
+        'https://overpass.osm.ch/api/interpreter',
+        'https://overpass.private.coffee/api/interpreter'
+    ];
+
+    // Modal Control Logic
+    function toggleModal(show) {
+        document.getElementById('info-modal').style.display = show ? 'flex' : 'none';
+    }
+
+    // Initialize MapLibre with Versatiles Colorful style
+    const map = new maplibregl.Map({
+        container: 'map',
+        style: 'https://tiles.versatiles.org/assets/styles/colorful/style.json',
+        center: [4.9041, 52.3676], // Amsterdam
+        zoom: 16
+    });
+
+    async function loadCities() {
+        try {
+            const response = await fetch('https://raw.githubusercontent.com/mapsmania/geocoder/main/cities.json');
+            cityData = await response.json();
+        } catch (e) {
+            console.error("Failed to load cities search asset data.", e);
+        }
+    }
+    loadCities();
+
+    function handleSearch(query) {
+        const resultsList = document.getElementById('search-results');
+        if (!query || query.length < 2) {
+            resultsList.style.display = 'none';
+            return;
+        }
+
+        const matches = cityData.filter(city => 
+            city.name.toLowerCase().includes(query.toLowerCase())
+        ).slice(0, 5);
+
+        if (matches.length === 0) {
+            resultsList.style.display = 'none';
+            return;
+        }
+
+        resultsList.innerHTML = matches.map(city => `
+            <li onclick="goToCity(${city.lat}, ${city.lng}, '${city.name}')">
+                ${city.name} <span style="color:#888; font-size:11px;">(${city.lat.toFixed(2)}, ${city.lng.toFixed(2)})</span>
+            </li>
+        `).join('');
+        resultsList.style.display = 'block';
+    }
+
+    function goToCity(lat, lng, name) {
+        document.getElementById('search-input').value = name;
+        document.getElementById('search-results').style.display = 'none';
+        
+        map.flyTo({
+            center: [lng, lat],
+            zoom: 16,
+            essential: true
+        });
+    }
+
+    map.on('load', () => {
+        map.addSource('analysis-results', {
+            type: 'geojson',
+            data: turf.featureCollection([])
+        });
+        map.addLayer({
+            id: 'building-analysis',
+            type: 'fill',
+            source: 'analysis-results',
+            paint: {
+                'fill-color': ['get', 'mapColor'],
+                'fill-opacity': 0.6,
+                'fill-outline-color': '#333'
+            }
+        });
+
+        map.addSource('analyzed-parks-source', {
+            type: 'geojson',
+            data: turf.featureCollection([])
+        });
+        map.addLayer({
+            id: 'parks-highlight',
+            type: 'fill',
+            source: 'analyzed-parks-source',
+            paint: {
+                'fill-color': '#2ecc71',
+                'fill-opacity': 0.25,
+                'fill-outline-color': '#27ae60'
+            }
+        });
+
+        map.addSource('analyzed-trees-source', {
+            type: 'geojson',
+            data: turf.featureCollection([])
+        });
+        map.addLayer({
+            id: 'trees-highlight',
+            type: 'circle',
+            source: 'analyzed-trees-source',
+            paint: {
+                'circle-radius': 5,
+                'circle-color': '#27ae60',
+                'circle-stroke-width': 1,
+                'circle-stroke-color': '#ffffff'
+            }
+        });
+    });
+
+    async function fetchOverpassData(bbox) {
+        const query = `
+            [out:json][timeout:30];
+            (
+              node["natural"="tree"](${bbox});
+              way["leisure"="park"](${bbox});
+              relation["leisure"="park"](${bbox});
+              way["landuse"="village_green"](${bbox});
+              relation["landuse"="village_green"](${bbox});
+              way["leisure"="recreation_ground"](${bbox});
+              relation["leisure"="recreation_ground"](${bbox});
+            );
+            out body;
+            >;
+            out skel qt;
+        `;
+        const encodedQuery = encodeURIComponent(query);
+
+        for (const baseUrl of API_ENDPOINTS) {
+            const url = `${baseUrl}?data=${encodedQuery}`;
+            try {
+                console.log(`Attempting to fetch spatial data from: ${baseUrl}`);
+                const response = await fetch(url);
+                if (response.ok) return await response.json();
+                console.warn(`Endpoint ${baseUrl} returned status: ${response.status}. Trying fallback...`);
+            } catch (error) {
+                console.warn(`Failed to connect to ${baseUrl}: ${error.message}. Trying fallback...`);
+            }
+        }
+        throw new Error("All Overpass API endpoints failed to respond.");
+    }
+
+    async function analyzeArea() {
+        const status = document.getElementById('status');
+        if (map.getZoom() < 15) {
+            status.innerHTML = "❌ Zoom in closer to evaluate features.";
+            return;
+        }
+
+        status.innerHTML = "⏳ Querying building layout...";
+        const allFeatures = map.queryRenderedFeatures();
+        const renderedBuildings = allFeatures.filter(f => f.layer['source-layer'] === 'buildings');
+            
+        if (!renderedBuildings.length) {
+            status.innerHTML = "❌ No buildings found. Make sure buildings are visible on screen.";
+            return;
+        }
+
+        status.innerHTML = "⏳ Fetching spatial data with 300m buffer from Overpass...";    
+        try {
+            const bounds = map.getBounds();
+            const viewportPoly = turf.bboxPolygon([bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()]);
+            const bufferedViewport = turf.buffer(viewportPoly, 300, { units: 'meters' });
+            const bufferedBboxArr = turf.bbox(bufferedViewport);
+            const overpassBbox = `${bufferedBboxArr[1]},${bufferedBboxArr[0]},${bufferedBboxArr[3]},${bufferedBboxArr[2]}`;
+
+            const overpassRawData = await fetchOverpassData(overpassBbox);
+
+            status.innerHTML = "⏳ Computing 3-30-300 algorithms...";
+
+            const treeGeoJSON = osmtogeojson(overpassRawData, "tree");
+            const parkPolygons = osmtogeojson(overpassRawData, "park").features;
+
+            map.getSource('analyzed-parks-source').setData(turf.featureCollection(parkPolygons));
+            map.getSource('analyzed-trees-source').setData(treeGeoJSON);
+
+            let counts = { green: 0, yellow: 0, blue: 0, red: 0, error: 0 };
+
+            const evaluatedBuildings = renderedBuildings.map(b => {
+                const buildingGeo = turf.feature(b.geometry, { ...b.properties });
+                let nearPark = false;
+                let treeCount = 0;
+                
+                let center;
+                try {
+                    center = turf.centroid(buildingGeo);
+                } catch(e) {
+                    buildingGeo.properties.mapColor = "#7f8c8d"; 
+                    counts.error++;
+                    return buildingGeo;
+                }
+
+                if (parkPolygons.length > 0) {
+                    for (let park of parkPolygons) {
+                        try {
+                            if (turf.booleanPointInPolygon(center, park)) {
+                                nearPark = true;
+                                break;
+                            }
+                            let lines = turf.polygonToLine(park);
+                            let featuresToCheck = lines.type === "FeatureCollection" ? lines.features : [lines];
+                            
+                            for (let line of featuresToCheck) {
+                                const nearestPoint = turf.nearestPointOnLine(line, center);
+                                const distToParkEdge = turf.distance(center, nearestPoint, { units: 'meters' });
+                                if (distToParkEdge <= 300) {
+                                    nearPark = true;
+                                    break; 
+                                }
+                            }
+                            if (nearPark) break;
+                        } catch(e) { continue; }
+                    }
+                }
+
+                treeGeoJSON.features.forEach(tree => {
+                    const distToTree = turf.distance(center, tree, { units: 'meters' });
+                    if (distToTree <= 35) treeCount++;
+                });
+
+                let color = "#e74c3c"; 
+                if (nearPark && treeCount >= 3) {
+                    color = "#2ecc71"; 
+                    counts.green++;
+                } else if (nearPark) {
+                    color = "#f1c40f"; 
+                    counts.yellow++;
+                } else if (treeCount >= 3) {
+                    color = "#3498db"; 
+                    counts.blue++;
+                } else {
+                    counts.red++;
+                }
+
+                buildingGeo.properties.mapColor = color;
+                return buildingGeo;
+            });
+
+            map.getSource('analysis-results').setData(turf.featureCollection(evaluatedBuildings));
+            
+            status.innerHTML = `
+                <div style="margin-top: 10px; border-top: 1px solid #ccc; padding-top: 10px;">
+                    <b style="color: #27ae60;">✨ Done! Analysis updated.</b>
+                    <table style="width: 100%; margin-top: 8px; font-size: 12px; border-collapse: collapse;">
+                        <tr style="border-bottom: 1px solid #eee; height: 22px;">
+                            <td><span style="color:#2ecc71; font-weight:bold;">●</span> Passed Both (3-300):</td>
+                            <td style="text-align:right; font-weight:bold;">${counts.green}</td>
+                        </tr>
+                        <tr style="border-bottom: 1px solid #eee; height: 22px;">
+                            <td><span style="color:#f1c40f; font-weight:bold;">●</span> Park Only (300m):</td>
+                            <td style="text-align:right; font-weight:bold;">${counts.yellow}</td>
+                        </tr>
+                        <tr style="border-bottom: 1px solid #eee; height: 22px;">
+                            <td><span style="color:#3498db; font-weight:bold;">●</span> Trees Only (3 within 35m):</td>
+                            <td style="text-align:right; font-weight:bold;">${counts.blue}</td>
+                        </tr>
+                        <tr style="border-bottom: 1px solid #eee; height: 22px;">
+                            <td><span style="color:#e74c3c; font-weight:bold;">●</span> Failed Both:</td>
+                            <td style="text-align:right; font-weight:bold;">${counts.red}</td>
+                        </tr>
+                        ${counts.error > 0 ? `<tr style="height: 22px;"><td>⚠️ Invalid Geometry:</td><td style="text-align:right;">${counts.error}</td></tr>` : ''}
+                    </table>
+                </div>
+            `;
+
+        } catch(err) {
+            console.error(err);
+            status.innerHTML = "❌ Error processing spatial logic.";
+        }
+    }
+
+    function osmtogeojson(osmData, filterType) {
+        const nodes = {};
+        const features = [];
+        
+        osmData.elements.forEach(el => {
+            if (el.type === 'node') nodes[el.id] = [el.lon, el.lat];
+        });
+
+        osmData.elements.forEach(el => {
+            if (filterType === 'tree' && el.type === 'node' && el.tags && el.tags.natural === 'tree') {
+                features.push(turf.point([el.lon, el.lat], el.tags));
+            }
+            if (filterType === 'park' && (el.type === 'way' || el.type === 'relation') && el.nodes) {
+                const coords = el.nodes.map(nodeId => nodes[nodeId]).filter(c => c !== undefined);
+                if (coords.length > 2) {
+                    if (coords[0][0] !== coords[coords.length-1][0] || coords[0][1] !== coords[coords.length-1][1]) {
+                        coords.push(coords[0]);
+                    }
+                    features.push(turf.polygon([coords], el.tags));
+                }
+            }
+        });
+        return turf.featureCollection(features);
+    }
+</script>
+</body>
+</html>
